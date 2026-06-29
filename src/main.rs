@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 use control::Shared;
-use rtp_aec::filter::{Filter, Mode};
+use rtp_aec::filter::{Config, Filter, Mode};
 use rtp_aec::{capture, rtp};
 
 #[derive(Parser, Debug)]
@@ -68,6 +68,27 @@ struct Args {
     /// the ASR/LLM (avoids the self-conversation interference).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     asr_forward: bool,
+
+    // --- suppressor (Mode::Suppress) tuning; see filter::Config ---
+    /// Bulk echo delay D (ms): the mic echo lags the reference by this.
+    #[arg(long, default_value_t = 450)]
+    delay_ms: u64,
+    /// Echo window back of (t-D) (ms): reverb tail + D under-estimate.
+    #[arg(long, default_value_t = 300)]
+    tail_ms: u64,
+    /// Echo window forward of (t-D) (ms): D over-estimate / jitter.
+    #[arg(long, default_value_t = 90)]
+    guard_ms: u64,
+    /// Far-end "active" RMS threshold.
+    #[arg(long, default_value_t = 0.02)]
+    ref_thresh: f32,
+    /// Mic gain while gated (0.0 = full mute).
+    #[arg(long, default_value_t = 0.0)]
+    gain: f32,
+    /// Double-talk ratio: pass the mic when its RMS > ratio × echo estimate.
+    /// 0 disables (pure gate).
+    #[arg(long, default_value_t = 0.0)]
+    dtd_ratio: f32,
 }
 
 fn parse_mode(s: &str) -> std::result::Result<Mode, String> {
@@ -188,7 +209,15 @@ async fn main() -> Result<()> {
     drop(tx);
 
     // Processor: owns the filter, emits cleaned RTP to the ASR.
-    let mut filt = Filter::new(args.mode);
+    let cfg = Config {
+        delay_ms: args.delay_ms,
+        tail_ms: args.tail_ms,
+        guard_ms: args.guard_ms,
+        ref_thresh: args.ref_thresh,
+        gain: args.gain,
+        dtd_ratio: args.dtd_ratio,
+    };
+    let mut filt = Filter::with_config(args.mode, cfg);
     let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));
     let mut cap = match &args.capture {
         Some(p) => {
@@ -211,14 +240,14 @@ async fn main() -> Result<()> {
                         if let Some(w) = cap.as_mut() {
                             let _ = w.record(capture::TAG_REF, t, &s);
                         }
-                        filt.push_reference(&s);
+                        filt.push_reference(t / 1000, &s);
                         shared.ref_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     Frame::Mic(t, s) => {
                         if let Some(w) = cap.as_mut() {
                             let _ = w.record(capture::TAG_MIC, t, &s);
                         }
-                        let out = filt.process_mic(&s);
+                        let out = filt.process_mic(t / 1000, &s);
                         shared.mic_frames.fetch_add(1, Ordering::Relaxed);
                         if shared.asr_forward.load(Ordering::Relaxed) {
                             let pkt = sender.build(&out);
@@ -232,10 +261,10 @@ async fn main() -> Result<()> {
                 }
             }
             _ = tick.tick() => {
-                let (mic, refs, ms) = filt.stats();
+                let (mic, refs, gated) = filt.stats();
                 let gate = shared.asr_forward.load(Ordering::Relaxed);
-                eprintln!("stats: mic_frames={mic} ref_frames={refs} ref_ring={ms}ms asr_forward={gate}");
-                shared.ref_ring_ms.store(ms, Ordering::Relaxed);
+                eprintln!("stats: mic_frames={mic} ref_frames={refs} gated={gated} asr_forward={gate}");
+                shared.gated_frames.store(gated, Ordering::Relaxed);
                 if let Some(w) = cap.as_mut() {
                     let _ = w.flush();
                 }

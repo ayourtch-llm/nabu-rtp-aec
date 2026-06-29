@@ -24,7 +24,7 @@ pub struct Shared {
     pub asr_forward: AtomicBool,
     pub mic_frames: AtomicU64,
     pub ref_frames: AtomicU64,
-    pub ref_ring_ms: AtomicU64,
+    pub gated_frames: AtomicU64,
     /// Mic frames withheld from the ASR because the gate was closed.
     pub withheld: AtomicU64,
 }
@@ -35,18 +35,18 @@ impl Shared {
             asr_forward: AtomicBool::new(asr_forward),
             mic_frames: AtomicU64::new(0),
             ref_frames: AtomicU64::new(0),
-            ref_ring_ms: AtomicU64::new(0),
+            gated_frames: AtomicU64::new(0),
             withheld: AtomicU64::new(0),
         })
     }
 
     fn state_json(&self) -> String {
         format!(
-            "{{\"asr_forward\":{},\"mic_frames\":{},\"ref_frames\":{},\"ref_ring_ms\":{},\"withheld\":{}}}\n",
+            "{{\"asr_forward\":{},\"mic_frames\":{},\"ref_frames\":{},\"gated_frames\":{},\"withheld\":{}}}\n",
             self.asr_forward.load(Ordering::Relaxed),
             self.mic_frames.load(Ordering::Relaxed),
             self.ref_frames.load(Ordering::Relaxed),
-            self.ref_ring_ms.load(Ordering::Relaxed),
+            self.gated_frames.load(Ordering::Relaxed),
             self.withheld.load(Ordering::Relaxed),
         )
     }
