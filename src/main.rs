@@ -12,10 +12,7 @@
 //! byte-for-byte on to the device (so the Nabu still hears TTS) *and* decoded
 //! as the far-end tap for the filter.
 
-mod capture;
 mod control;
-mod filter;
-mod rtp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -29,7 +26,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 use control::Shared;
-use filter::{Filter, Mode};
+use rtp_aec::filter::{Filter, Mode};
+use rtp_aec::{capture, rtp};
 
 #[derive(Parser, Debug)]
 #[command(about = "Software AEC/echo-suppression filter for the Nabu voice loop (RTP/L16 in, RTP/L16 out).")]
