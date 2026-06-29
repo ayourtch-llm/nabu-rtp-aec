@@ -103,6 +103,10 @@ struct Args {
     /// (barge-in on top of echo). 0 disables.
     #[arg(long, default_value_t = 2.8)]
     dtd_margin: f32,
+    /// [xcorr gate] double-talk hangover (ms): hold the gate open this long
+    /// after detecting near-end so a barge-in isn't chopped by brief echo dips.
+    #[arg(long, default_value_t = 400)]
+    dtd_hold_ms: u64,
 }
 
 fn parse_gate(s: &str) -> std::result::Result<Gate, String> {
@@ -242,6 +246,7 @@ async fn main() -> Result<()> {
         win_ms: args.win_ms,
         xcorr_thresh: args.xcorr_thresh,
         dtd_margin: args.dtd_margin,
+        dtd_hold_ms: args.dtd_hold_ms,
     };
     let mut filt = Filter::with_config(args.mode, cfg);
     let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));

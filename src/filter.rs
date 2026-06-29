@@ -65,6 +65,10 @@ pub struct Config {
     /// the learned echo prediction (near-end riding on the echo = barge-in).
     /// 0 disables (pure correlation gate).
     pub dtd_margin: f32,
+    /// [Xcorr gate] double-talk hangover (ms): once near-end speech is
+    /// detected, keep passing for this long so brief echo-dominant dips mid
+    /// barge-in don't re-gate and chop the utterance into garbled fragments.
+    pub dtd_hold_ms: u64,
 }
 
 impl Default for Config {
@@ -87,6 +91,7 @@ impl Default for Config {
             // margin 0 / pure correlation) for one stray echo word over 30 s
             // of continuous echo-only — the barge-in fix the live test wanted.
             dtd_margin: 2.8,
+            dtd_hold_ms: 400,
         }
     }
 }
@@ -161,6 +166,8 @@ pub struct Filter {
     last_corr: f32,
     /// Learned mic-to-reference echo coupling (envelope ratio).
     echo_gain: f32,
+    /// Pass-through hold deadline (ms wall clock) after detecting near-end.
+    hold_until_ms: u64,
     // Counters.
     mic_frames: u64,
     ref_frames: u64,
@@ -184,6 +191,7 @@ impl Filter {
             ref_env: EnvTrack::new(cap_bins),
             last_corr: 0.0,
             echo_gain: 1.0,
+            hold_until_ms: 0,
             mic_frames: 0,
             ref_frames: 0,
             gated_frames: 0,
@@ -310,11 +318,17 @@ impl Filter {
         // riding on top of the echo (barge-in) ⇒ pass.
         let mic_e = mean(&mic_w);
         let predicted_echo = self.echo_gain * best_ref_mean;
-        if self.cfg.dtd_margin > 0.0
+        let near_end = self.cfg.dtd_margin > 0.0
             && predicted_echo > 1e-5
-            && mic_e > self.cfg.dtd_margin * predicted_echo
-        {
-            return false; // near-end on top of echo → barge-in passes
+            && mic_e > self.cfg.dtd_margin * predicted_echo;
+        if near_end {
+            // Near-end on top of echo → barge-in passes, and arm the hangover
+            // so the rest of the utterance isn't chopped by brief echo dips.
+            self.hold_until_ms = t_ms + self.cfg.dtd_hold_ms;
+            return false;
+        }
+        if t_ms < self.hold_until_ms {
+            return false; // hangover: still inside a detected barge-in
         }
 
         // Echo-dominated: learn the coupling (only here, so near-end doesn't
