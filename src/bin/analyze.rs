@@ -76,15 +76,17 @@ fn main() -> anyhow::Result<()> {
 /// Place each frame on a common 16 kHz grid by its arrival timestamp; mic and
 /// reference share the same t_us origin so they're aligned to one wall clock.
 fn reconstruct(recs: &[capture::Record]) -> (Vec<f32>, Vec<f32>) {
+    // Rebase to the earliest timestamp (a /dump window starts mid-stream).
+    let t0 = recs.iter().map(|r| r.t_us).min().unwrap_or(0);
     let mut max_idx = 0usize;
     for r in recs {
-        let idx = (r.t_us as u128 * SR as u128 / 1_000_000) as usize;
+        let idx = ((r.t_us - t0) as u128 * SR as u128 / 1_000_000) as usize;
         max_idx = max_idx.max(idx + r.samples.len());
     }
     let mut mic = vec![0f32; max_idx];
     let mut rfr = vec![0f32; max_idx];
     for r in recs {
-        let idx = (r.t_us as u128 * SR as u128 / 1_000_000) as usize;
+        let idx = ((r.t_us - t0) as u128 * SR as u128 / 1_000_000) as usize;
         let dst = match r.tag {
             TAG_MIC => &mut mic,
             TAG_REF => &mut rfr,

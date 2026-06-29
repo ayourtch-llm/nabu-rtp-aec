@@ -85,6 +85,9 @@ pub struct Shared {
     pub gated_frames: AtomicU64,
     /// Mic frames withheld from the ASR because the gate was closed.
     pub withheld: AtomicU64,
+    /// Duck the relayed TTS until this wall-clock ms (0 = full volume). Set by
+    /// the gate on near-end/barge-in detection; read by the reference relay.
+    pub duck_until_ms: AtomicU64,
     /// Always-on circular recording of both streams.
     pub ring: Mutex<Ring>,
 }
@@ -97,6 +100,7 @@ impl Shared {
             ref_frames: AtomicU64::new(0),
             gated_frames: AtomicU64::new(0),
             withheld: AtomicU64::new(0),
+            duck_until_ms: AtomicU64::new(0),
             ring: Mutex::new(Ring::new(ring_secs)),
         })
     }

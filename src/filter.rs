@@ -168,6 +168,9 @@ pub struct Filter {
     echo_gain: f32,
     /// Pass-through hold deadline (ms wall clock) after detecting near-end.
     hold_until_ms: u64,
+    /// Did the last processed mic frame look like a TTS-overlap barge-in?
+    /// (near-end on top of echo, or inside the hangover) — drives TTS ducking.
+    last_bargein: bool,
     // Counters.
     mic_frames: u64,
     ref_frames: u64,
@@ -192,6 +195,7 @@ impl Filter {
             last_corr: 0.0,
             echo_gain: 1.0,
             hold_until_ms: 0,
+            last_bargein: false,
             mic_frames: 0,
             ref_frames: 0,
             gated_frames: 0,
@@ -215,6 +219,7 @@ impl Filter {
 
     pub fn process_mic(&mut self, t_ms: u64, mic: &[f32]) -> Vec<f32> {
         self.mic_frames += 1;
+        self.last_bargein = false;
         if self.mode == Mode::Passthrough {
             return mic.to_vec();
         }
@@ -306,8 +311,9 @@ impl Filter {
         self.last_corr = best;
 
         // Low correlation ⇒ either no echo (the on-device AEC handled it) or
-        // uncorrelated near-end speech ⇒ pass.
+        // uncorrelated near-end speech ⇒ pass. Not a TTS-overlap barge-in.
         if best <= self.cfg.xcorr_thresh {
+            self.last_bargein = false;
             return false;
         }
 
@@ -325,14 +331,17 @@ impl Filter {
             // Near-end on top of echo → barge-in passes, and arm the hangover
             // so the rest of the utterance isn't chopped by brief echo dips.
             self.hold_until_ms = t_ms + self.cfg.dtd_hold_ms;
+            self.last_bargein = true;
             return false;
         }
         if t_ms < self.hold_until_ms {
+            self.last_bargein = true;
             return false; // hangover: still inside a detected barge-in
         }
 
         // Echo-dominated: learn the coupling (only here, so near-end doesn't
         // inflate it) and suppress.
+        self.last_bargein = false;
         if best_ref_mean > 1e-5 {
             let inst = mic_e / best_ref_mean;
             self.echo_gain = 0.9 * self.echo_gain + 0.1 * inst;
@@ -347,6 +356,12 @@ impl Filter {
 
     pub fn last_corr(&self) -> f32 {
         self.last_corr
+    }
+
+    /// Whether the last mic frame looked like a TTS-overlap barge-in (drives
+    /// ducking of the relayed TTS).
+    pub fn last_bargein(&self) -> bool {
+        self.last_bargein
     }
 }
 

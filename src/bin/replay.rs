@@ -47,12 +47,16 @@ fn main() -> anyhow::Result<()> {
         ref_out
     );
 
+    // Rebase to the first record's timestamp — a /dump window starts mid-stream
+    // (large t_us), so absolute pacing would wait minutes before the 1st packet.
+    let t0 = recs.first().map(|r| r.t_us).unwrap_or(0);
+
     let start = Instant::now();
     let mut sent_mic = 0u64;
     let mut sent_ref = 0u64;
     for r in &recs {
-        // Pace to the recorded arrival time (scaled by speed).
-        let target = Duration::from_micros((r.t_us as f64 / speed) as u64);
+        // Pace to the recorded arrival time (rebased, scaled by speed).
+        let target = Duration::from_micros(((r.t_us.saturating_sub(t0)) as f64 / speed) as u64);
         let elapsed = start.elapsed();
         if target > elapsed {
             thread::sleep(target - elapsed);

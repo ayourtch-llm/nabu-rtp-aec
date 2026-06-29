@@ -74,6 +74,15 @@ struct Args {
     #[arg(long, default_value_t = 900)]
     ring_secs: u64,
 
+    /// Duck (attenuate) the TTS relayed to the Nabu to this gain while a
+    /// barge-in is detected — less echo when you talk + audible "I heard you"
+    /// feedback. 1.0 disables. The relay ramps smoothly to avoid clicks.
+    #[arg(long, default_value_t = 0.35)]
+    duck_gain: f32,
+    /// Keep ducking this long (ms) after the last barge-in frame.
+    #[arg(long, default_value_t = 600)]
+    duck_hold_ms: u64,
+
     // --- suppressor (Mode::Suppress) tuning; see filter::Config ---
     /// Gate strategy: energy (loudness-based) or xcorr (envelope correlation).
     #[arg(long, value_parser = parse_gate, default_value = "xcorr")]
@@ -207,14 +216,19 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Reference receiver: relay raw bytes to the Nabu *first* (lowest latency
-    // on the TTS audio path), then decode the far-end tap for the filter.
+    // Reference receiver: relay to the Nabu *first* (lowest latency on the TTS
+    // audio path) — ducking the volume (smooth per-sample ramp) while a
+    // barge-in is detected — then decode the far-end tap for the filter.
     let ref_tx = tx.clone();
     let relay_sock = out_sock.clone();
     let ref_start = start;
+    let shared_relay = shared.clone();
+    let duck_gain = args.duck_gain;
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         let mut samples = Vec::with_capacity(rtp::PACKET_SAMPLES);
+        let mut scaled = Vec::with_capacity(rtp::HEADER_BYTES + rtp::PACKET_SAMPLES * 2);
+        let mut cur_gain = 1.0f32;
         loop {
             let n = match ref_sock.recv(&mut buf).await {
                 Ok(n) => n,
@@ -223,12 +237,37 @@ async fn main() -> Result<()> {
                     continue;
                 }
             };
+            let t = ref_start.elapsed().as_micros() as u64;
             if let Some(dst) = ref_relay {
-                if let Err(e) = relay_sock.send_to(&buf[..n], dst).await {
+                let ducking = duck_gain < 0.999
+                    && (t / 1000) < shared_relay.duck_until_ms.load(Ordering::Relaxed);
+                let target = if ducking { duck_gain } else { 1.0 };
+                let at_unity = (cur_gain - 1.0).abs() < 1e-4 && (target - 1.0).abs() < 1e-4;
+                let send_buf: &[u8] = if at_unity || n < rtp::HEADER_BYTES + 2 || buf[0] != 0x80 {
+                    &buf[..n] // full volume (or non-standard header) → verbatim
+                } else {
+                    // Scale the L16 payload, ramping cur_gain→target across the
+                    // packet so volume changes glide (no click). Header (incl.
+                    // seq/ts/ssrc) preserved so the device JB treats it as the
+                    // same stream.
+                    scaled.clear();
+                    scaled.extend_from_slice(&buf[..n]);
+                    let nsamp = (n - rtp::HEADER_BYTES) / 2;
+                    for i in 0..nsamp {
+                        let frac = if nsamp > 1 { i as f32 / (nsamp - 1) as f32 } else { 1.0 };
+                        let g = cur_gain + (target - cur_gain) * frac;
+                        let off = rtp::HEADER_BYTES + i * 2;
+                        let s = i16::from_be_bytes([scaled[off], scaled[off + 1]]) as f32;
+                        let v = (s * g).clamp(-32768.0, 32767.0) as i16;
+                        scaled[off..off + 2].copy_from_slice(&v.to_be_bytes());
+                    }
+                    cur_gain = target;
+                    &scaled[..n]
+                };
+                if let Err(e) = relay_sock.send_to(send_buf, dst).await {
                     eprintln!("ref relay error: {e}");
                 }
             }
-            let t = ref_start.elapsed().as_micros() as u64;
             if rtp::parse_l16(&buf[..n], &mut samples).is_none() {
                 continue; // not audio; already relayed verbatim
             }
@@ -286,6 +325,11 @@ async fn main() -> Result<()> {
                         }
                         shared.ring.lock().expect("ring poisoned").push(capture::TAG_MIC, t, &s);
                         let out = filt.process_mic(t / 1000, &s);
+                        if filt.last_bargein() {
+                            shared
+                                .duck_until_ms
+                                .store(t / 1000 + args.duck_hold_ms, Ordering::Relaxed);
+                        }
                         shared.mic_frames.fetch_add(1, Ordering::Relaxed);
                         if shared.asr_forward.load(Ordering::Relaxed) {
                             let pkt = sender.build(&out);
