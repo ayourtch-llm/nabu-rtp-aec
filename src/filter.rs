@@ -65,6 +65,11 @@ pub struct Config {
     /// the learned echo prediction (near-end riding on the echo = barge-in).
     /// 0 disables (pure correlation gate).
     pub dtd_margin: f32,
+    /// [Xcorr gate] softer margin to start DUCKING the TTS (vs `dtd_margin` to
+    /// PASS audio to the ASR). Ducking on a weaker near-end hint drops the echo
+    /// fast, so the confident pass fires sooner → faster barge-in lock-on, with
+    /// no extra echo leaked to the ASR. Should be ≤ dtd_margin.
+    pub duck_margin: f32,
     /// [Xcorr gate] double-talk hangover (ms): once near-end speech is
     /// detected, keep passing for this long so brief echo-dominant dips mid
     /// barge-in don't re-gate and chop the utterance into garbled fragments.
@@ -91,6 +96,7 @@ impl Default for Config {
             // margin 0 / pure correlation) for one stray echo word over 30 s
             // of continuous echo-only — the barge-in fix the live test wanted.
             dtd_margin: 2.8,
+            duck_margin: 1.5,
             dtd_hold_ms: 400,
         }
     }
@@ -324,12 +330,16 @@ impl Filter {
         // riding on top of the echo (barge-in) ⇒ pass.
         let mic_e = mean(&mic_w);
         let predicted_echo = self.echo_gain * best_ref_mean;
-        let near_end = self.cfg.dtd_margin > 0.0
-            && predicted_echo > 1e-5
-            && mic_e > self.cfg.dtd_margin * predicted_echo;
-        if near_end {
-            // Near-end on top of echo → barge-in passes, and arm the hangover
-            // so the rest of the utterance isn't chopped by brief echo dips.
+        let ok = predicted_echo > 1e-5;
+        // PASS to ASR only on the strict margin (confident near-end on echo).
+        let near_pass = self.cfg.dtd_margin > 0.0 && ok && mic_e > self.cfg.dtd_margin * predicted_echo;
+        // DUCK the TTS on the softer margin (a hint of near-end) — drops the
+        // echo early so the strict pass fires sooner (faster lock-on).
+        let near_duck = self.cfg.duck_margin > 0.0 && ok && mic_e > self.cfg.duck_margin * predicted_echo;
+
+        if near_pass {
+            // Confident barge-in → pass + arm the hangover so the rest of the
+            // utterance isn't chopped by brief echo dips.
             self.hold_until_ms = t_ms + self.cfg.dtd_hold_ms;
             self.last_bargein = true;
             return false;
@@ -339,10 +349,11 @@ impl Filter {
             return false; // hangover: still inside a detected barge-in
         }
 
-        // Echo-dominated: learn the coupling (only here, so near-end doesn't
-        // inflate it) and suppress.
-        self.last_bargein = false;
-        if best_ref_mean > 1e-5 {
+        // Suppress this frame to the ASR — but DUCK the TTS if there's a near-end
+        // hint, so the echo drops and the next frames lock on faster. Learn the
+        // echo coupling only when there's NO near-end hint (so it isn't inflated).
+        self.last_bargein = near_duck;
+        if !near_duck && best_ref_mean > 1e-5 {
             let inst = mic_e / best_ref_mean;
             self.echo_gain = 0.9 * self.echo_gain + 0.1 * inst;
         }
