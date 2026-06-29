@@ -69,6 +69,11 @@ struct Args {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     asr_forward: bool,
 
+    /// Always-on circular recording of both streams, in seconds (0 = off).
+    /// Dump a recent window anytime via `GET /dump?last=SECS&path=FILE`.
+    #[arg(long, default_value_t = 900)]
+    ring_secs: u64,
+
     // --- suppressor (Mode::Suppress) tuning; see filter::Config ---
     /// Gate strategy: energy (loudness-based) or xcorr (envelope correlation).
     #[arg(long, value_parser = parse_gate, default_value = "xcorr")]
@@ -168,7 +173,7 @@ async fn main() -> Result<()> {
         args.asr_forward,
     );
 
-    let shared = Shared::new(args.asr_forward);
+    let shared = Shared::new(args.asr_forward, args.ring_secs);
     let http = TcpListener::bind(args.http_listen)
         .await
         .with_context(|| format!("binding http-listen {}", args.http_listen))?;
@@ -271,6 +276,7 @@ async fn main() -> Result<()> {
                         if let Some(w) = cap.as_mut() {
                             let _ = w.record(capture::TAG_REF, t, &s);
                         }
+                        shared.ring.lock().expect("ring poisoned").push(capture::TAG_REF, t, &s);
                         filt.push_reference(t / 1000, &s);
                         shared.ref_frames.fetch_add(1, Ordering::Relaxed);
                     }
@@ -278,6 +284,7 @@ async fn main() -> Result<()> {
                         if let Some(w) = cap.as_mut() {
                             let _ = w.record(capture::TAG_MIC, t, &s);
                         }
+                        shared.ring.lock().expect("ring poisoned").push(capture::TAG_MIC, t, &s);
                         let out = filt.process_mic(t / 1000, &s);
                         shared.mic_frames.fetch_add(1, Ordering::Relaxed);
                         if shared.asr_forward.load(Ordering::Relaxed) {
