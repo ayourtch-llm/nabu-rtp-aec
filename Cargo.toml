@@ -8,6 +8,7 @@ description = "Software acoustic-echo filter for the Nabu voice loop: taps the k
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 anyhow = "1"
+rustfft = "6"
 
 [profile.release]
 opt-level = 3
