@@ -1,0 +1,13 @@
+[package]
+name = "rtp-aec"
+version = "0.1.0"
+edition = "2021"
+description = "Software acoustic-echo filter for the Nabu voice loop: taps the kokoro TTS reference + the Nabu mic, both RTP/L16, and emits a cleaned RTP/L16 stream to the ASR."
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+anyhow = "1"
+
+[profile.release]
+opt-level = 3

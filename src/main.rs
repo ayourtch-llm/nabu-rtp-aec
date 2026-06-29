@@ -1,0 +1,188 @@
+//! rtp-aec — software echo filter for the Nabu voice loop.
+//!
+//! Sits between the Nabu mic and the ASR, tapping kokoro's TTS reference:
+//!
+//! ```text
+//!   kokoro --reference-out → :ref_listen ─┐ (relayed on to the Nabu)
+//!                                          ├─ Filter ─→ cleaned RTP → ASR
+//!   Nabu mic RTP ────────── → :mic_listen ─┘
+//! ```
+//!
+//! Both inputs are RTP/L16 (16 kHz mono, PT 11). The reference is relayed
+//! byte-for-byte on to the device (so the Nabu still hears TTS) *and* decoded
+//! as the far-end tap for the filter.
+
+mod filter;
+mod rtp;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+use filter::{Filter, Mode};
+
+#[derive(Parser, Debug)]
+#[command(about = "Software AEC/echo-suppression filter for the Nabu voice loop (RTP/L16 in, RTP/L16 out).")]
+struct Args {
+    /// Where the Nabu sends its mic RTP (near end). Point the device's
+    /// `setasr <this-host> 9999` here.
+    #[arg(long, default_value = "0.0.0.0:9999")]
+    mic_listen: SocketAddr,
+
+    /// Where to send the cleaned RTP. Point `transcribe_live --udp-listen` here.
+    #[arg(long, default_value = "127.0.0.1:9990")]
+    asr_out: SocketAddr,
+
+    /// Where kokoro sends its TTS reference RTP (far end). Point
+    /// speak-server's `--reference-out <this-host>:9998` here.
+    #[arg(long, default_value = "0.0.0.0:9998")]
+    ref_listen: SocketAddr,
+
+    /// Relay the reference on to the Nabu so it still plays TTS. Set to the
+    /// device's `settts` port. Empty = don't relay (e.g. for offline tests).
+    #[arg(long, default_value = "192.168.0.183:9998")]
+    ref_relay: String,
+
+    /// Filtering mode.
+    #[arg(long, value_parser = parse_mode, default_value = "passthrough")]
+    mode: Mode,
+}
+
+fn parse_mode(s: &str) -> std::result::Result<Mode, String> {
+    match s {
+        "passthrough" => Ok(Mode::Passthrough),
+        "suppress" => Ok(Mode::Suppress),
+        other => Err(format!("unknown mode '{other}' (passthrough|suppress)")),
+    }
+}
+
+/// One decoded frame arriving at the processor, tagged by which stream.
+enum Frame {
+    Mic(Vec<f32>),
+    Ref(Vec<f32>),
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let mic_sock = UdpSocket::bind(args.mic_listen)
+        .await
+        .with_context(|| format!("binding mic-listen {}", args.mic_listen))?;
+    let ref_sock = UdpSocket::bind(args.ref_listen)
+        .await
+        .with_context(|| format!("binding ref-listen {}", args.ref_listen))?;
+    let out_sock = Arc::new(
+        UdpSocket::bind("0.0.0.0:0")
+            .await
+            .context("binding output socket")?,
+    );
+
+    let ref_relay: Option<SocketAddr> = if args.ref_relay.trim().is_empty() {
+        None
+    } else {
+        Some(
+            args.ref_relay
+                .parse()
+                .with_context(|| format!("parsing ref-relay '{}'", args.ref_relay))?,
+        )
+    };
+
+    eprintln!(
+        "rtp-aec: mode={:?} mic-listen={} asr-out={} ref-listen={} ref-relay={}",
+        args.mode,
+        args.mic_listen,
+        args.asr_out,
+        args.ref_listen,
+        ref_relay.map(|a| a.to_string()).unwrap_or_else(|| "(none)".into()),
+    );
+
+    let (tx, mut rx) = mpsc::channel::<Frame>(256);
+
+    // Mic receiver: parse → forward decoded frame to the processor.
+    let mic_tx = tx.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        let mut samples = Vec::with_capacity(rtp::PACKET_SAMPLES);
+        loop {
+            let n = match mic_sock.recv(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("mic recv error: {e}");
+                    continue;
+                }
+            };
+            if rtp::parse_l16(&buf[..n], &mut samples).is_none() {
+                eprintln!("mic: dropping non-RTP datagram ({n} bytes)");
+                continue;
+            }
+            if mic_tx.send(Frame::Mic(samples.clone())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Reference receiver: relay raw bytes to the Nabu *first* (lowest latency
+    // on the TTS audio path), then decode the far-end tap for the filter.
+    let ref_tx = tx.clone();
+    let relay_sock = out_sock.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_536];
+        let mut samples = Vec::with_capacity(rtp::PACKET_SAMPLES);
+        loop {
+            let n = match ref_sock.recv(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("ref recv error: {e}");
+                    continue;
+                }
+            };
+            if let Some(dst) = ref_relay {
+                if let Err(e) = relay_sock.send_to(&buf[..n], dst).await {
+                    eprintln!("ref relay error: {e}");
+                }
+            }
+            if rtp::parse_l16(&buf[..n], &mut samples).is_none() {
+                continue; // not audio; already relayed verbatim
+            }
+            if ref_tx.send(Frame::Ref(samples.clone())).await.is_err() {
+                break;
+            }
+        }
+    });
+    drop(tx);
+
+    // Processor: owns the filter, emits cleaned RTP to the ASR.
+    let mut filt = Filter::new(args.mode);
+    let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe = rx.recv() => {
+                let Some(frame) = maybe else { break };
+                match frame {
+                    Frame::Ref(s) => filt.push_reference(&s),
+                    Frame::Mic(s) => {
+                        let out = filt.process_mic(&s);
+                        let pkt = sender.build(&out);
+                        if let Err(e) = out_sock.send_to(pkt, args.asr_out).await {
+                            eprintln!("asr-out send error: {e}");
+                        }
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let (mic, refs, ms) = filt.stats();
+                eprintln!("stats: mic_frames={mic} ref_frames={refs} ref_ring={ms}ms");
+            }
+        }
+    }
+
+    Ok(())
+}
