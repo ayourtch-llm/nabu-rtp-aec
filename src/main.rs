@@ -12,11 +12,14 @@
 //! byte-for-byte on to the device (so the Nabu still hears TTS) *and* decoded
 //! as the far-end tap for the filter.
 
+mod capture;
 mod filter;
 mod rtp;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -50,6 +53,11 @@ struct Args {
     /// Filtering mode.
     #[arg(long, value_parser = parse_mode, default_value = "passthrough")]
     mode: Mode,
+
+    /// Capture both decoded streams (timestamped) to this file for offline
+    /// DSP development. Passthrough still runs, so the live loop is unaffected.
+    #[arg(long)]
+    capture: Option<PathBuf>,
 }
 
 fn parse_mode(s: &str) -> std::result::Result<Mode, String> {
@@ -60,10 +68,11 @@ fn parse_mode(s: &str) -> std::result::Result<Mode, String> {
     }
 }
 
-/// One decoded frame arriving at the processor, tagged by which stream.
+/// One decoded frame arriving at the processor, tagged by which stream and
+/// stamped with its arrival time (µs since start) for capture/alignment.
 enum Frame {
-    Mic(Vec<f32>),
-    Ref(Vec<f32>),
+    Mic(u64, Vec<f32>),
+    Ref(u64, Vec<f32>),
 }
 
 #[tokio::main]
@@ -102,6 +111,7 @@ async fn main() -> Result<()> {
     );
 
     let (tx, mut rx) = mpsc::channel::<Frame>(256);
+    let start = Instant::now();
 
     // Mic receiver: parse → forward decoded frame to the processor.
     let mic_tx = tx.clone();
@@ -116,11 +126,12 @@ async fn main() -> Result<()> {
                     continue;
                 }
             };
+            let t = start.elapsed().as_micros() as u64;
             if rtp::parse_l16(&buf[..n], &mut samples).is_none() {
                 eprintln!("mic: dropping non-RTP datagram ({n} bytes)");
                 continue;
             }
-            if mic_tx.send(Frame::Mic(samples.clone())).await.is_err() {
+            if mic_tx.send(Frame::Mic(t, samples.clone())).await.is_err() {
                 break;
             }
         }
@@ -130,6 +141,7 @@ async fn main() -> Result<()> {
     // on the TTS audio path), then decode the far-end tap for the filter.
     let ref_tx = tx.clone();
     let relay_sock = out_sock.clone();
+    let ref_start = start;
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65_536];
         let mut samples = Vec::with_capacity(rtp::PACKET_SAMPLES);
@@ -146,10 +158,11 @@ async fn main() -> Result<()> {
                     eprintln!("ref relay error: {e}");
                 }
             }
+            let t = ref_start.elapsed().as_micros() as u64;
             if rtp::parse_l16(&buf[..n], &mut samples).is_none() {
                 continue; // not audio; already relayed verbatim
             }
-            if ref_tx.send(Frame::Ref(samples.clone())).await.is_err() {
+            if ref_tx.send(Frame::Ref(t, samples.clone())).await.is_err() {
                 break;
             }
         }
@@ -159,6 +172,15 @@ async fn main() -> Result<()> {
     // Processor: owns the filter, emits cleaned RTP to the ASR.
     let mut filt = Filter::new(args.mode);
     let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));
+    let mut cap = match &args.capture {
+        Some(p) => {
+            let w = capture::Writer::create(p)
+                .with_context(|| format!("creating capture file {}", p.display()))?;
+            eprintln!("capturing both streams to {}", p.display());
+            Some(w)
+        }
+        None => None,
+    };
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -167,8 +189,16 @@ async fn main() -> Result<()> {
             maybe = rx.recv() => {
                 let Some(frame) = maybe else { break };
                 match frame {
-                    Frame::Ref(s) => filt.push_reference(&s),
-                    Frame::Mic(s) => {
+                    Frame::Ref(t, s) => {
+                        if let Some(w) = cap.as_mut() {
+                            let _ = w.record(capture::TAG_REF, t, &s);
+                        }
+                        filt.push_reference(&s);
+                    }
+                    Frame::Mic(t, s) => {
+                        if let Some(w) = cap.as_mut() {
+                            let _ = w.record(capture::TAG_MIC, t, &s);
+                        }
                         let out = filt.process_mic(&s);
                         let pkt = sender.build(&out);
                         if let Err(e) = out_sock.send_to(pkt, args.asr_out).await {
@@ -180,9 +210,15 @@ async fn main() -> Result<()> {
             _ = tick.tick() => {
                 let (mic, refs, ms) = filt.stats();
                 eprintln!("stats: mic_frames={mic} ref_frames={refs} ref_ring={ms}ms");
+                if let Some(w) = cap.as_mut() {
+                    let _ = w.flush();
+                }
             }
         }
     }
 
+    if let Some(w) = cap.as_mut() {
+        let _ = w.flush();
+    }
     Ok(())
 }
