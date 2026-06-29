@@ -13,19 +13,22 @@
 //! as the far-end tap for the filter.
 
 mod capture;
+mod control;
 mod filter;
 mod rtp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
+use control::Shared;
 use filter::{Filter, Mode};
 
 #[derive(Parser, Debug)]
@@ -58,6 +61,15 @@ struct Args {
     /// DSP development. Passthrough still runs, so the live loop is unaffected.
     #[arg(long)]
     capture: Option<PathBuf>,
+
+    /// HTTP control surface (gate mic→ASR, query state). See control.rs.
+    #[arg(long, default_value = "127.0.0.1:9988")]
+    http_listen: SocketAddr,
+
+    /// Initial mic→ASR forwarding state. Set false to capture without feeding
+    /// the ASR/LLM (avoids the self-conversation interference).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    asr_forward: bool,
 }
 
 fn parse_mode(s: &str) -> std::result::Result<Mode, String> {
@@ -102,13 +114,21 @@ async fn main() -> Result<()> {
     };
 
     eprintln!(
-        "rtp-aec: mode={:?} mic-listen={} asr-out={} ref-listen={} ref-relay={}",
+        "rtp-aec: mode={:?} mic-listen={} asr-out={} ref-listen={} ref-relay={} asr-forward={}",
         args.mode,
         args.mic_listen,
         args.asr_out,
         args.ref_listen,
         ref_relay.map(|a| a.to_string()).unwrap_or_else(|| "(none)".into()),
+        args.asr_forward,
     );
+
+    let shared = Shared::new(args.asr_forward);
+    let http = TcpListener::bind(args.http_listen)
+        .await
+        .with_context(|| format!("binding http-listen {}", args.http_listen))?;
+    eprintln!("http control on http://{}/", args.http_listen);
+    tokio::spawn(control::serve(http, shared.clone()));
 
     let (tx, mut rx) = mpsc::channel::<Frame>(256);
     let start = Instant::now();
@@ -194,22 +214,30 @@ async fn main() -> Result<()> {
                             let _ = w.record(capture::TAG_REF, t, &s);
                         }
                         filt.push_reference(&s);
+                        shared.ref_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     Frame::Mic(t, s) => {
                         if let Some(w) = cap.as_mut() {
                             let _ = w.record(capture::TAG_MIC, t, &s);
                         }
                         let out = filt.process_mic(&s);
-                        let pkt = sender.build(&out);
-                        if let Err(e) = out_sock.send_to(pkt, args.asr_out).await {
-                            eprintln!("asr-out send error: {e}");
+                        shared.mic_frames.fetch_add(1, Ordering::Relaxed);
+                        if shared.asr_forward.load(Ordering::Relaxed) {
+                            let pkt = sender.build(&out);
+                            if let Err(e) = out_sock.send_to(pkt, args.asr_out).await {
+                                eprintln!("asr-out send error: {e}");
+                            }
+                        } else {
+                            shared.withheld.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
             }
             _ = tick.tick() => {
                 let (mic, refs, ms) = filt.stats();
-                eprintln!("stats: mic_frames={mic} ref_frames={refs} ref_ring={ms}ms");
+                let gate = shared.asr_forward.load(Ordering::Relaxed);
+                eprintln!("stats: mic_frames={mic} ref_frames={refs} ref_ring={ms}ms asr_forward={gate}");
+                shared.ref_ring_ms.store(ms, Ordering::Relaxed);
                 if let Some(w) = cap.as_mut() {
                     let _ = w.flush();
                 }
