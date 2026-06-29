@@ -98,6 +98,11 @@ struct Args {
     /// [xcorr gate] suppress when best envelope correlation exceeds this.
     #[arg(long, default_value_t = 0.6)]
     xcorr_thresh: f32,
+    /// [xcorr gate] echo-return-loss double-talk margin: pass a correlated
+    /// frame anyway when mic energy > margin × learned echo prediction
+    /// (barge-in on top of echo). 0 disables.
+    #[arg(long, default_value_t = 2.8)]
+    dtd_margin: f32,
 }
 
 fn parse_gate(s: &str) -> std::result::Result<Gate, String> {
@@ -236,6 +241,7 @@ async fn main() -> Result<()> {
         dtd_ratio: args.dtd_ratio,
         win_ms: args.win_ms,
         xcorr_thresh: args.xcorr_thresh,
+        dtd_margin: args.dtd_margin,
     };
     let mut filt = Filter::with_config(args.mode, cfg);
     let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));

@@ -60,6 +60,11 @@ pub struct Config {
     pub win_ms: u64,
     /// [Xcorr gate] suppress when the best envelope correlation exceeds this.
     pub xcorr_thresh: f32,
+    /// [Xcorr gate] echo-return-loss double-talk margin: in a correlated
+    /// (echo) region, pass anyway when the mic energy exceeds `dtd_margin` ×
+    /// the learned echo prediction (near-end riding on the echo = barge-in).
+    /// 0 disables (pure correlation gate).
+    pub dtd_margin: f32,
 }
 
 impl Default for Config {
@@ -77,6 +82,11 @@ impl Default for Config {
             // (must keep near-end): 0.6 = echo-only fully gated, most counted
             // numbers preserved, zero Greek-letter echo leak. >0.7 leaks echo.
             xcorr_thresh: 0.6,
+            // Echo-return-loss double-talk margin. 2.8 tuned on the two
+            // captures: near-all counted numbers preserved (vs ~half at
+            // margin 0 / pure correlation) for one stray echo word over 30 s
+            // of continuous echo-only — the barge-in fix the live test wanted.
+            dtd_margin: 2.8,
         }
     }
 }
@@ -149,6 +159,8 @@ pub struct Filter {
     mic_env: EnvTrack,
     ref_env: EnvTrack,
     last_corr: f32,
+    /// Learned mic-to-reference echo coupling (envelope ratio).
+    echo_gain: f32,
     // Counters.
     mic_frames: u64,
     ref_frames: u64,
@@ -171,6 +183,7 @@ impl Filter {
             mic_env: EnvTrack::new(cap_bins),
             ref_env: EnvTrack::new(cap_bins),
             last_corr: 0.0,
+            echo_gain: 1.0,
             mic_frames: 0,
             ref_frames: 0,
             gated_frames: 0,
@@ -260,6 +273,7 @@ impl Filter {
         let lag_lo = (self.cfg.delay_ms.saturating_sub(self.cfg.guard_ms)) / BIN_MS;
         let lag_hi = (self.cfg.delay_ms + self.cfg.tail_ms) / BIN_MS;
         let mut best = 0.0f32;
+        let mut best_ref_mean = 0.0f32;
         for lag in lag_lo..=lag_hi {
             if m_start < lag {
                 continue;
@@ -278,10 +292,38 @@ impl Filter {
             let corr = dot / (mic_norm * ref_norm2.sqrt());
             if corr > best {
                 best = corr;
+                best_ref_mean = rm;
             }
         }
         self.last_corr = best;
-        best > self.cfg.xcorr_thresh
+
+        // Low correlation ⇒ either no echo (the on-device AEC handled it) or
+        // uncorrelated near-end speech ⇒ pass.
+        if best <= self.cfg.xcorr_thresh {
+            return false;
+        }
+
+        // Correlated ⇒ we're in an echo region. Echo-return-loss check: how
+        // much mic energy is there beyond what the echo explains? `echo_gain`
+        // learns the mic-to-reference echo coupling on echo-only frames; if the
+        // mic now exceeds that prediction by `dtd_margin`, near-end speech is
+        // riding on top of the echo (barge-in) ⇒ pass.
+        let mic_e = mean(&mic_w);
+        let predicted_echo = self.echo_gain * best_ref_mean;
+        if self.cfg.dtd_margin > 0.0
+            && predicted_echo > 1e-5
+            && mic_e > self.cfg.dtd_margin * predicted_echo
+        {
+            return false; // near-end on top of echo → barge-in passes
+        }
+
+        // Echo-dominated: learn the coupling (only here, so near-end doesn't
+        // inflate it) and suppress.
+        if best_ref_mean > 1e-5 {
+            let inst = mic_e / best_ref_mean;
+            self.echo_gain = 0.9 * self.echo_gain + 0.1 * inst;
+        }
+        true
     }
 
     /// (mic_frames, ref_frames, gated_frames).
