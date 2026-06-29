@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 use control::Shared;
-use rtp_aec::filter::{Config, Filter, Mode};
+use rtp_aec::filter::{Config, Filter, Gate, Mode};
 use rtp_aec::{capture, rtp};
 
 #[derive(Parser, Debug)]
@@ -70,25 +70,42 @@ struct Args {
     asr_forward: bool,
 
     // --- suppressor (Mode::Suppress) tuning; see filter::Config ---
+    /// Gate strategy: energy (loudness-based) or xcorr (envelope correlation).
+    #[arg(long, value_parser = parse_gate, default_value = "xcorr")]
+    gate: Gate,
     /// Bulk echo delay D (ms): the mic echo lags the reference by this.
-    #[arg(long, default_value_t = 450)]
+    #[arg(long, default_value_t = 480)]
     delay_ms: u64,
     /// Echo window back of (t-D) (ms): reverb tail + D under-estimate.
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 250)]
     tail_ms: u64,
     /// Echo window forward of (t-D) (ms): D over-estimate / jitter.
-    #[arg(long, default_value_t = 90)]
+    #[arg(long, default_value_t = 120)]
     guard_ms: u64,
-    /// Far-end "active" RMS threshold.
+    /// Far-end "active" RMS threshold (energy gate).
     #[arg(long, default_value_t = 0.02)]
     ref_thresh: f32,
     /// Mic gain while gated (0.0 = full mute).
     #[arg(long, default_value_t = 0.0)]
     gain: f32,
-    /// Double-talk ratio: pass the mic when its RMS > ratio × echo estimate.
+    /// [energy gate] pass the mic when its RMS > ratio × echo estimate.
     /// 0 disables (pure gate).
     #[arg(long, default_value_t = 0.0)]
     dtd_ratio: f32,
+    /// [xcorr gate] mic envelope correlation window (ms).
+    #[arg(long, default_value_t = 200)]
+    win_ms: u64,
+    /// [xcorr gate] suppress when best envelope correlation exceeds this.
+    #[arg(long, default_value_t = 0.6)]
+    xcorr_thresh: f32,
+}
+
+fn parse_gate(s: &str) -> std::result::Result<Gate, String> {
+    match s {
+        "energy" => Ok(Gate::Energy),
+        "xcorr" => Ok(Gate::Xcorr),
+        other => Err(format!("unknown gate '{other}' (energy|xcorr)")),
+    }
 }
 
 fn parse_mode(s: &str) -> std::result::Result<Mode, String> {
@@ -210,12 +227,15 @@ async fn main() -> Result<()> {
 
     // Processor: owns the filter, emits cleaned RTP to the ASR.
     let cfg = Config {
+        gate: args.gate,
         delay_ms: args.delay_ms,
         tail_ms: args.tail_ms,
         guard_ms: args.guard_ms,
         ref_thresh: args.ref_thresh,
         gain: args.gain,
         dtd_ratio: args.dtd_ratio,
+        win_ms: args.win_ms,
+        xcorr_thresh: args.xcorr_thresh,
     };
     let mut filt = Filter::with_config(args.mode, cfg);
     let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));
