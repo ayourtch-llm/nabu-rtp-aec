@@ -76,6 +76,15 @@ impl Sender {
     }
 
     /// Serialize one packet; the returned slice is valid until the next call.
+    /// Build with an explicit RTP timestamp (sample-clock position of the first
+    /// sample). Use when the timestamp must reflect a true timeline *including*
+    /// silence gaps (e.g. replaying a capture by recorded arrival time) rather
+    /// than cumulative samples sent.
+    pub fn build_at(&mut self, samples: &[f32], ts: u32) -> &[u8] {
+        self.ts = ts;
+        self.build(samples)
+    }
+
     pub fn build(&mut self, samples: &[f32]) -> &[u8] {
         self.packet.clear();
         self.packet.resize(HEADER_BYTES, 0);

@@ -61,17 +61,22 @@ fn main() -> anyhow::Result<()> {
         if target > elapsed {
             thread::sleep(target - elapsed);
         }
+        // RTP timestamp = true sample-clock position (rebased t_us × 16 kHz), so
+        // it reflects silence gaps and BOTH streams share one origin — letting a
+        // downstream assign a processing-lag-immune, cross-comparable time to each
+        // decoded word.
+        let ts = ((r.t_us.saturating_sub(t0)) as u128 * 16_000 / 1_000_000) as u32;
         match r.tag {
             TAG_MIC => {
                 if let Some(dst) = mic_out {
-                    let pkt = mic_send.build(&r.samples);
+                    let pkt = mic_send.build_at(&r.samples, ts);
                     let _ = sock.send_to(pkt, dst);
                     sent_mic += 1;
                 }
             }
             TAG_REF => {
                 if let Some(dst) = ref_out {
-                    let pkt = ref_send.build(&r.samples);
+                    let pkt = ref_send.build_at(&r.samples, ts);
                     let _ = sock.send_to(pkt, dst);
                     sent_ref += 1;
                 }
