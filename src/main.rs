@@ -51,6 +51,16 @@ struct Args {
     #[arg(long, default_value = "192.168.0.183:9998")]
     ref_relay: String,
 
+    /// Tee the CLEANED mic to a second ASR (e.g. tag_live --mic-listen), in
+    /// addition to --asr-out. Stamped with a clock SHARED with --ref-out2 (the
+    /// frame arrival time), so a dual-stream tagger can align the two streams.
+    #[arg(long)]
+    asr_out2: Option<SocketAddr>,
+    /// Tee the reference to a second ASR (e.g. tag_live --ref-listen), on the
+    /// same shared clock as --asr-out2.
+    #[arg(long)]
+    ref_out2: Option<SocketAddr>,
+
     /// Filtering mode.
     #[arg(long, value_parser = parse_mode, default_value = "passthrough")]
     mode: Mode,
@@ -299,6 +309,12 @@ async fn main() -> Result<()> {
     };
     let mut filt = Filter::with_config(args.mode, cfg);
     let mut sender = rtp::Sender::new(rtp::ssrc(*b"ACLN"));
+    // Tee senders for the dual-stream tagger. Both stamp packets with the frame
+    // ARRIVAL time (µs→samples), a clock shared between the two streams so the
+    // tagger can match echo to reference across the ~delay.
+    let mut mic2_sender = rtp::Sender::new(rtp::ssrc(*b"TAGM"));
+    let mut ref2_sender = rtp::Sender::new(rtp::ssrc(*b"TAGR"));
+    let ts_of = |t_us: u64| -> u32 { (t_us as u128 * 16 / 1000) as u32 };
     let mut cap = match &args.capture {
         Some(p) => {
             let w = capture::Writer::create(p)
@@ -323,6 +339,10 @@ async fn main() -> Result<()> {
                         shared.ring.lock().expect("ring poisoned").push(capture::TAG_REF, t, &s);
                         filt.push_reference(t / 1000, &s);
                         shared.ref_frames.fetch_add(1, Ordering::Relaxed);
+                        if let Some(dst) = args.ref_out2 {
+                            let pkt = ref2_sender.build_at(&s, ts_of(t));
+                            let _ = out_sock.send_to(pkt, dst).await;
+                        }
                     }
                     Frame::Mic(t, s) => {
                         if let Some(w) = cap.as_mut() {
@@ -336,6 +356,12 @@ async fn main() -> Result<()> {
                                 .store(t / 1000 + args.duck_hold_ms, Ordering::Relaxed);
                         }
                         shared.mic_frames.fetch_add(1, Ordering::Relaxed);
+                        if let Some(dst) = args.asr_out2 {
+                            // RAW mic (with residual echo) — tag_live does its own
+                            // echo removal via tagging, so it must see the echo.
+                            let pkt = mic2_sender.build_at(&s, ts_of(t));
+                            let _ = out_sock.send_to(pkt, dst).await;
+                        }
                         if shared.asr_forward.load(Ordering::Relaxed) {
                             let pkt = sender.build(&out);
                             if let Err(e) = out_sock.send_to(pkt, args.asr_out).await {
